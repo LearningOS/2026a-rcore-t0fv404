@@ -236,11 +236,10 @@ impl MemorySet {
     /// shrink the area to new_end
     #[allow(unused)]
     pub fn shrink_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
-        if let Some(area) = self
-            .areas
-            .iter_mut()
-            .find(|area| area.vpn_range.get_start() == start.floor())
-        {
+        if let Some(area) = self.areas.iter_mut().find(|area| {
+            area.vpn_range.get_start() == start.floor()
+                && area.vpn_range.get_end() >= new_end.floor()
+        }) {
             area.shrink_to(&mut self.page_table, new_end.ceil());
             true
         } else {
@@ -261,6 +260,74 @@ impl MemorySet {
         } else {
             false
         }
+    }
+
+    /// Find whether any page in the requested half-open range is mapped.
+    fn find_mapping(&self, start: VirtPageNum, end: VirtPageNum) -> bool {
+        VPNRange::new(start, end).into_iter().any(|vpn| {
+            self.page_table.translate(vpn).map_or(false, |pte| pte.is_valid())
+        })
+    }
+
+    /// Map vpn..end to physical frames.
+    pub fn map(&mut self, start: VirtPageNum, end: VirtPageNum, prot: MapPermission) -> bool {
+        if start == end {
+            return true;
+        }
+        if self.find_mapping(start, end) {
+            return false;
+        }
+        // TODO: check available physical memory before allocating frames.
+        self.push(
+            MapArea::new(start.into(), end.into(), MapType::Framed, prot),
+            None,
+        );
+        true
+    }
+
+    /// Unmap the entire requested range, preserving unrelated pages.
+    pub fn unmap(&mut self, start: VirtPageNum, end: VirtPageNum) -> bool {
+        if start == end {
+            return true;
+        }
+        // Validate first so a failed request does not partially unmap memory.
+        if !VPNRange::new(start, end).into_iter().all(|vpn| {
+            self.page_table.translate(vpn).map_or(false, |pte| {
+                pte.is_valid() && pte.flags().contains(PTEFlags::U)
+            })
+        }) {
+            return false;
+        }
+
+        let mut remaining = Vec::new();
+        for mut area in core::mem::take(&mut self.areas) {
+            let area_start = area.vpn_range.get_start();
+            let area_end = area.vpn_range.get_end();
+            let cut_start = start.max(area_start);
+            let cut_end = end.min(area_end);
+            if cut_start >= cut_end {
+                remaining.push(area);
+                continue;
+            }
+            for vpn in VPNRange::new(cut_start, cut_end) {
+                area.unmap_one(&mut self.page_table, vpn);
+            }
+            if cut_end < area_end {
+                let right = MapArea {
+                    vpn_range: VPNRange::new(cut_end, area_end),
+                    data_frames: area.data_frames.split_off(&cut_end),
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                };
+                remaining.push(right);
+            }
+            if area_start < cut_start {
+                area.vpn_range = VPNRange::new(area_start, cut_start);
+                remaining.push(area);
+            }
+        }
+        self.areas = remaining;
+        true
     }
 }
 /// map area structure, controls a contiguous piece of virtual memory
@@ -376,6 +443,12 @@ bitflags! {
         const X = 1 << 3;
         ///Accessible in U mode
         const U = 1 << 4;
+    }
+}
+
+impl From<u8> for MapPermission {
+    fn from(value: u8) -> Self {
+        MapPermission { bits: value }
     }
 }
 

@@ -318,6 +318,19 @@ impl MemorySet {
             false
         }
     }
+
+    /// check vpn is alloced
+    pub fn check_alloc(&self, vpn: VirtPageNum) -> bool {
+        if let Some(_) = self.areas.iter().find(|area| {
+            let start = area.vpn_range.get_start();
+            let end = area.vpn_range.get_end();
+            start <= vpn && vpn < end
+        }) {
+            true
+        } else {
+            false
+        }
+    }
 }
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {

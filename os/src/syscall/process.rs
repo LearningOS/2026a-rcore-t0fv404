@@ -1,13 +1,19 @@
 //! Process management syscalls
-use alloc::sync::Arc;
+use core::mem::size_of;
+
+use alloc::{slice, sync::Arc};
 
 use crate::{
     loader::get_app_data_by_name,
-    mm::{translated_refmut, translated_str},
+    mm::{
+        translated_byte_buffer, translated_refmut, translated_str, MapPermission, VPNRange,
+        VirtAddr,
+    },
     task::{
         add_task, current_task, current_user_token, exit_current_and_run_next,
         suspend_current_and_run_next,
     },
+    timer::get_time_us,
 };
 
 #[repr(C)]
@@ -67,7 +73,11 @@ pub fn sys_exec(path: *const u8) -> isize {
 /// If there is not a child process whose pid is same as given, return -1.
 /// Else if there is a child process but it is still running, return -2.
 pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
-    trace!("kernel::pid[{}] sys_waitpid [{}]", current_task().unwrap().pid.0, pid);
+    trace!(
+        "kernel::pid[{}] sys_waitpid [{}]",
+        current_task().unwrap().pid.0,
+        pid
+    );
     let task = current_task().unwrap();
     // find a child process
 
@@ -105,30 +115,88 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
 /// YOUR JOB: get time with second and microsecond
 /// HINT: You might reimplement it with virtual memory management.
 /// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
     trace!(
         "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
         current_task().unwrap().pid.0
     );
-    -1
+    let us = get_time_us();
+    let value = TimeVal {
+        sec: us / 1_000_000,
+        usec: us % 1_000_000,
+    };
+    let src = unsafe {
+        slice::from_raw_parts(
+            (&value as *const TimeVal).cast::<u8>(),
+            size_of::<TimeVal>(),
+        )
+    };
+    let mut offset = 0;
+    let buffers =
+        translated_byte_buffer(current_user_token(), ts as *const u8, size_of::<TimeVal>());
+    for b in buffers {
+        let end = offset + b.len();
+        b.copy_from_slice(&src[offset..end]);
+        offset = end;
+    }
+    0
 }
 
 /// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
+pub fn sys_mmap(start: usize, len: usize, prot: usize) -> isize {
     trace!(
         "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
         current_task().unwrap().pid.0
     );
-    -1
+    // check args
+    let va_start = VirtAddr::from(start);
+    if !va_start.aligned() {
+        return -1;
+    }
+    let vpn_start = va_start.floor();
+    let vpn_end = VirtAddr::from(start + len).ceil();
+    // println!("start: {}, end: {}", vpn_start.0, vpn_end.0);
+    if prot & !0x7 != 0 || prot & 0x7 == 0 {
+        return -1;
+    }
+    let prot = MapPermission::from_bits((prot as u8) << 1).unwrap() | MapPermission::U;
+
+    // map
+    let tcb = current_task().unwrap();
+    let mut inner = tcb.inner_exclusive_access();
+    let memory_set = &mut inner.memory_set;
+    for vpn in VPNRange::new(vpn_start, vpn_end) {
+        if memory_set.check_alloc(vpn) {
+            return -1;
+        }
+    }
+    memory_set.insert_framed_area(va_start, (start + len).into(), prot);
+    0
 }
 
 /// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
+pub fn sys_munmap(start: usize, len: usize) -> isize {
     trace!(
         "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
         current_task().unwrap().pid.0
     );
-    -1
+    let va_start = VirtAddr::from(start);
+    if !va_start.aligned() {
+        return -1;
+    }
+    let vpn_start = va_start.floor();
+    let vpn_end = VirtAddr::from(start + len).ceil();
+    let tcb = current_task().unwrap();
+    let mut inner = tcb.inner_exclusive_access();
+    let memory_set = &mut inner.memory_set;
+    for vpn in VPNRange::new(vpn_start, vpn_end) {
+        if !memory_set.check_alloc(vpn) {
+            return -1;
+        }
+    }
+    // TODO 假设实例只释放mmap出来的完整区块
+    memory_set.remove_area_with_start_vpn(vpn_start);
+    0
 }
 
 /// change data segment size
@@ -143,19 +211,35 @@ pub fn sys_sbrk(size: i32) -> isize {
 
 /// YOUR JOB: Implement spawn.
 /// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
+pub fn sys_spawn(path: *const u8) -> isize {
     trace!(
         "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
         current_task().unwrap().pid.0
     );
-    -1
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    if let Some(data) = get_app_data_by_name(path.as_str()) {
+        let current_task = current_task().unwrap();
+        let new_task = current_task.spawn(data);
+        let new_pid = new_task.pid.0;
+        add_task(new_task);
+        new_pid as isize
+    } else {
+        -1
+    }
 }
 
 // YOUR JOB: Set task priority.
-pub fn sys_set_priority(_prio: isize) -> isize {
+pub fn sys_set_priority(prio: isize) -> isize {
     trace!(
         "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
         current_task().unwrap().pid.0
     );
-    -1
+    if prio < 2 {
+        return -1;
+    }
+    let current_task = current_task().unwrap();
+    let mut inner = current_task.inner_exclusive_access();
+    inner.priority = prio.unsigned_abs();
+    prio
 }

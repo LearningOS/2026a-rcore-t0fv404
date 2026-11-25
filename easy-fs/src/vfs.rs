@@ -138,6 +138,129 @@ impl Inode {
         )))
         // release efs lock automatically by compiler
     }
+    /// Get inode id of current inode
+    pub fn inode_id(&self) -> u32 {
+        let fs = self.fs.lock();
+        fs.get_inode_id(self.block_id as u32, self.block_offset)
+    }
+    /// Whether current inode is a directory
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
+    }
+    /// Link count of the inode with `inode_id` under current directory
+    pub fn link_count(&self, inode_id: u32) -> usize {
+        let _fs = self.fs.lock();
+        self.read_disk_inode(|disk_inode| {
+            let file_count = (disk_inode.size as usize) / DIRENT_SZ;
+            let mut count = 0;
+            let mut dirent = DirEntry::empty();
+            for i in 0..file_count {
+                assert_eq!(
+                    disk_inode.read_at(DIRENT_SZ * i, dirent.as_bytes_mut(), &self.block_device,),
+                    DIRENT_SZ,
+                );
+                if dirent.inode_id() == inode_id {
+                    count += 1;
+                }
+            }
+            count
+        })
+    }
+    /// Link inode
+    pub fn link(&self, old_name: &str, new_name: &str) -> bool {
+        // compare name
+        if old_name == new_name || self.find(new_name).is_some() {
+            return false;
+        }
+        // get old
+        if let Some(old_inode) = self.find(old_name) {
+            let old_inode_id = old_inode.inode_id();
+            let mut fs = self.fs.lock();
+            // add dirnet
+            self.modify_disk_inode(|root_inode| {
+                // append file in the dirent
+                let file_count = (root_inode.size as usize) / DIRENT_SZ;
+                let new_size = (file_count + 1) * DIRENT_SZ;
+                // increase size
+                self.increase_size(new_size as u32, root_inode, &mut fs);
+                // write dirent
+                let dirent = DirEntry::new(new_name, old_inode_id);
+                root_inode.write_at(
+                    file_count * DIRENT_SZ,
+                    dirent.as_bytes(),
+                    &self.block_device,
+                );
+            });
+            // sync
+            block_cache_sync_all();
+            true
+        } else {
+            false
+        }
+    }
+    /// Unlink inode
+    pub fn unlink(&self, name: &str) -> bool {
+        let mut fs = self.fs.lock();
+        let inode_id = match self.read_disk_inode(|root_inode| {
+            assert!(root_inode.is_dir());
+            self.find_inode_id(name, root_inode)
+        }) {
+            Some(inode_id) => inode_id,
+            None => return false,
+        };
+        let count = self.modify_disk_inode(|root_inode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let mut count = 0;
+            let mut target = file_count;
+            let mut dirent = DirEntry::empty();
+            for i in 0..file_count {
+                assert_eq!(
+                    root_inode.read_at(DIRENT_SZ * i, dirent.as_bytes_mut(), &self.block_device,),
+                    DIRENT_SZ,
+                );
+                if dirent.inode_id() == inode_id {
+                    count += 1;
+                }
+                if dirent.name() == name {
+                    target = i;
+                }
+            }
+            if target < file_count {
+                let mut last_dirent = DirEntry::empty();
+                assert_eq!(
+                    root_inode.read_at(
+                        DIRENT_SZ * (file_count - 1),
+                        last_dirent.as_bytes_mut(),
+                        &self.block_device,
+                    ),
+                    DIRENT_SZ,
+                );
+                root_inode.write_at(
+                    DIRENT_SZ * target,
+                    last_dirent.as_bytes(),
+                    &self.block_device,
+                );
+                root_inode.size -= DIRENT_SZ as u32;
+            }
+            count - 1
+        });
+        // del inode & data blocks if this is the last link
+        if count == 0 {
+            let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
+            let data_blocks = get_block_cache(block_id as usize, Arc::clone(&self.block_device))
+                .lock()
+                .modify(block_offset, |disk_inode: &mut DiskInode| {
+                    disk_inode.clear_size(&self.block_device)
+                });
+            for data_block in data_blocks {
+                fs.dealloc_data(data_block);
+            }
+            fs.dealloc_inode(inode_id);
+        }
+        // sync
+        block_cache_sync_all();
+        true
+    }
     /// List inodes under current inode
     pub fn ls(&self) -> Vec<String> {
         let _fs = self.fs.lock();

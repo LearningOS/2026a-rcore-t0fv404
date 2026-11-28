@@ -9,6 +9,7 @@ use crate::fs::{File, Stdin, Stdout};
 use crate::mm::{translated_refmut, MemorySet, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::trap::{trap_handler, TrapContext};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -49,6 +50,10 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// is deadlock detect?
+    pub deadlock_detect: bool,
+    /// deadlock source
+    pub deadlock_source: DeadlockDetect,
 }
 
 impl ProcessControlBlockInner {
@@ -81,6 +86,135 @@ impl ProcessControlBlockInner {
     /// get a task with tid in this process
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
+    }
+}
+
+pub struct DeadlockDetect {
+    pub available: Vec<usize>,
+    pub allocation: Vec<Vec<usize>>,
+    pub need: Vec<Vec<usize>>,
+    // Blocking resources hand permits directly to the first waiting task.
+    // Spin mutexes have no handoff queue.
+    waiters: Vec<Option<VecDeque<usize>>>,
+}
+
+impl DeadlockDetect {
+    pub fn new() -> Self {
+        Self {
+            available: Vec::new(),
+            allocation: Vec::new(),
+            need: Vec::new(),
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Create or reuse the column for a resource ID.
+    pub fn create(&mut self, source: usize, count: usize, handoff: bool) {
+        let m = self.available.len().max(source + 1);
+        self.available.resize(m, 0);
+        self.waiters.resize_with(m, || None);
+        self.available[source] = count;
+        self.waiters[source] = if handoff { Some(VecDeque::new()) } else { None };
+        for row in &mut self.allocation {
+            row.resize(m, 0);
+            row[source] = 0;
+        }
+        for row in &mut self.need {
+            row.resize(m, 0);
+            row[source] = 0;
+        }
+    }
+
+    /// Record a request; return whether a resource was immediately allocated.
+    pub fn alloc(&mut self, id: usize, source: usize) -> bool {
+        let m = self.available.len();
+        if id >= self.allocation.len() {
+            self.allocation.resize_with(id + 1, || vec![0; m]);
+            self.need.resize_with(id + 1, || vec![0; m]);
+        }
+
+        if self.available[source] == 0 {
+            self.need[id][source] += 1;
+            if let Some(waiters) = &mut self.waiters[source] {
+                waiters.push_back(id);
+            }
+            false
+        } else {
+            self.available[source] -= 1;
+            self.allocation[id][source] += 1;
+            true
+        }
+    }
+
+    /// Undo exactly the request just recorded by alloc.
+    pub fn cancel(&mut self, id: usize, source: usize, allocated: bool) {
+        if allocated {
+            self.available[source] += 1;
+            self.allocation[id][source] -= 1;
+        } else {
+            self.need[id][source] -= 1;
+            if let Some(waiters) = &mut self.waiters[source] {
+                waiters.pop_back();
+            }
+        }
+    }
+
+    /// Complete a pending request after the actual acquisition returns.
+    /// Blocking handoffs are normally already recorded by dealloc.
+    pub fn grant(&mut self, id: usize, source: usize) {
+        if self.need[id][source] == 0 {
+            return;
+        }
+        if let Some(waiters) = &mut self.waiters[source] {
+            if let Some(index) = waiters.iter().position(|&tid| tid == id) {
+                waiters.remove(index);
+            }
+        }
+        self.available[source] = self.available[source].saturating_sub(1);
+        self.need[id][source] -= 1;
+        self.allocation[id][source] += 1;
+    }
+
+    /// Release a resource, handing it to the first waiter when appropriate.
+    pub fn dealloc(&mut self, id: usize, source: usize) {
+        // A semaphore may be posted by a thread that never acquired it.
+        if let Some(row) = self.allocation.get_mut(id) {
+            if row[source] != 0 {
+                row[source] -= 1;
+            }
+        }
+        if let Some(waiter) = self.waiters[source].as_mut().and_then(|queue| queue.pop_front()) {
+            self.need[waiter][source] -= 1;
+            self.allocation[waiter][source] += 1;
+        } else {
+            self.available[source] += 1;
+        }
+    }
+
+    /// check is dead?
+    pub fn check(&self) -> bool {
+        let mut finishes = vec![false; self.need.len()];
+        let mut works = self.available.clone();
+
+        while let Some((index, (finish, _))) = finishes
+            .iter_mut()
+            .zip(&self.need)
+            .enumerate()
+            .find(|(_, (finish, need))| {
+                !**finish && need.iter().zip(&works).all(|(n, w)| n <= w)
+            })
+        {
+            *finish = true;
+            for (w, a) in works.iter_mut().zip(&self.allocation[index]) {
+                *w += *a;
+            }
+        }
+        for f in finishes {
+            if !f {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -119,6 +253,8 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock_detect: false,
+                    deadlock_source: DeadlockDetect::new(),
                 })
             },
         });
@@ -245,6 +381,8 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock_detect: false,
+                    deadlock_source: DeadlockDetect::new(),
                 })
             },
         });
